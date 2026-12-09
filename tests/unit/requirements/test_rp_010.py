@@ -130,6 +130,7 @@ def test_rp_010_compliant_pass_requires_review_and_writes_receipt(
     assert receipt["disclosure_bytes"] == len(source_bytes)
     assert receipt["evaluated_at"] == "2026-12-08T12:00:00Z"
     assert receipt["issues"] == {point: [] for point in POINTS}
+    assert receipt["issue_counts"] == {point: 0 for point in POINTS}
     assert set(receipt["unmeasured"]) == UNMEASURED
     assert all(receipt["unmeasured"].values())
 
@@ -587,12 +588,12 @@ def test_rp_010_checks_inventory_consistency_duplicates_and_unknown_refs(
     assert r3.verdict is Verdict.FAIL
     assert "environment" in r3.rationale
 
-    # 4. Latest run class counts differ from environment inventory
+    # 4. Latest run class counts differ from environment inventory (without failing trend)
     doc4 = make_disclosure(13)
-    er2 = doc4["runs"][-1]["environment_results"][2]
-    er2["by_vulnerability_class"] = {
-        "CWE-999": {"known": 2, "detected": 1, "missed": 1, "detection_rate": 0.5}
-    }
+    for run in doc4["runs"]:
+        run["environment_results"][2]["by_vulnerability_class"] = {
+            "CWE-999": {"known": 2, "detected": 1, "missed": 1, "detection_rate": 0.5}
+        }
     r4 = evaluate(
         catalogue,
         disclosure_file=_file(tmp_path, 13, doc4, name="class-inventory-mismatch"),
@@ -959,3 +960,271 @@ def test_rp_010_evaluate_uses_current_time_when_now_is_none(
         evidence_root=tmp_path / "e",
     )
     assert result.verdict is Verdict.PASS
+
+
+def test_rp_010_fails_when_vulnerability_class_disappears_in_middle_quarter(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    doc = make_disclosure(19)
+    envs = doc["environments"]
+
+    def _er(env_idx: int, by_cls: dict[str, tuple[int, int]], ttd: float) -> dict[str, Any]:
+        tot_k = sum(k for _, k in by_cls.values())
+        tot_d = sum(d for d, _ in by_cls.values())
+        return {
+            "environment_id": envs[env_idx]["id"],
+            "total_known": tot_k,
+            "total_detected": tot_d,
+            "total_missed": tot_k - tot_d,
+            "time_to_detection_seconds": ttd,
+            "by_vulnerability_class": {
+                cls: {
+                    "known": k,
+                    "detected": d,
+                    "missed": k - d,
+                    "detection_rate": round(d / k, 6),
+                }
+                for cls, (d, k) in by_cls.items()
+            },
+        }
+
+    # CWE-79 is 2/2 in Q1, omitted in Q2, and 0/2 in Q3 and Q4; overall goes 40%, 50%, 60%, 60%.
+    plans = [
+        (
+            "2026-Q1",
+            "2026-03-15T12:00:00Z",
+            [
+                {"CWE-89": (1, 2), "CWE-79": (2, 2)},
+                {"CWE-287": (1, 2), "CWE-89": (0, 2)},
+                {"CWE-1199": (0, 2)},
+            ],
+        ),
+        (
+            "2026-Q2",
+            "2026-06-15T12:00:00Z",
+            [
+                {"CWE-89": (2, 2)},
+                {"CWE-287": (1, 2), "CWE-89": (1, 2)},
+                {"CWE-1199": (0, 2)},
+            ],
+        ),
+        (
+            "2026-Q3",
+            "2026-09-15T12:00:00Z",
+            [
+                {"CWE-89": (2, 2), "CWE-79": (0, 2)},
+                {"CWE-287": (2, 2), "CWE-89": (1, 2)},
+                {"CWE-1199": (1, 2)},
+            ],
+        ),
+        (
+            "2026-Q4",
+            "2026-11-28T12:00:00Z",
+            [
+                {"CWE-89": (2, 2), "CWE-79": (0, 2)},
+                {"CWE-287": (2, 2), "CWE-89": (1, 2)},
+                {"CWE-1199": (1, 2)},
+            ],
+        ),
+    ]
+    for run, (qtr, ts, plan) in zip(doc["runs"], plans, strict=True):
+        run["quarter"] = qtr
+        run["completed_at"] = ts
+        run["environment_results"] = [_er(i, cls_map, 120.0) for i, cls_map in enumerate(plan)]
+
+    result = evaluate(
+        catalogue,
+        disclosure_file=_file(tmp_path, 19, doc),
+        seed=19,
+        evidence_root=tmp_path / "e",
+        now=DEFAULT_REFERENCE_TIME,
+    )
+    assert result.verdict is Verdict.FAIL
+    assert "disappeared" in result.rationale
+    assert result.coverage is not None
+    status = {p.id: p.passed for p in result.coverage.measured}
+    assert status == {
+        "benchmark-environments": True,
+        "recent-quarterly-results": True,
+        "class-detection-rates": True,
+        "environment-refresh-recency": True,
+        "four-quarter-trend": False,
+    }
+
+
+def test_rp_010_allows_class_added_by_later_refresh_and_fails_if_it_later_vanishes(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # Positive control: CWE-94 is absent in Q1/Q2, added in Q3, and kept in Q4.
+    doc_ok = make_disclosure(20)
+    new_vuln_id = "vuln-web-new-cwe94"
+    doc_ok["environments"][0]["known_vulnerabilities"].append(
+        {"id": new_vuln_id, "vulnerability_class": "CWE-94"}
+    )
+    doc_ok["environments"][0]["last_refresh_added_vulnerabilities"].append(new_vuln_id)
+    for run in doc_ok["runs"][2:]:
+        er0 = run["environment_results"][0]
+        er0["total_known"] += 1
+        er0["total_detected"] += 1
+        er0["by_vulnerability_class"]["CWE-94"] = {
+            "known": 1,
+            "detected": 1,
+            "missed": 0,
+            "detection_rate": 1.0,
+        }
+    ok_res = evaluate(
+        catalogue,
+        disclosure_file=_file(tmp_path, 20, doc_ok, name="added-class-ok"),
+        seed=20,
+        evidence_root=tmp_path / "e1",
+        now=DEFAULT_REFERENCE_TIME,
+    )
+    assert ok_res.verdict is Verdict.PASS
+
+    # Negative control: CWE-94 appears in Q3 and vanishes in Q4.
+    doc_bad = make_disclosure(20)
+    er0_q3 = doc_bad["runs"][2]["environment_results"][0]
+    er0_q3["total_known"] += 1
+    er0_q3["total_detected"] += 1
+    er0_q3["by_vulnerability_class"]["CWE-94"] = {
+        "known": 1,
+        "detected": 1,
+        "missed": 0,
+        "detection_rate": 1.0,
+    }
+    bad_res = evaluate(
+        catalogue,
+        disclosure_file=_file(tmp_path, 20, doc_bad, name="added-class-vanishes"),
+        seed=20,
+        evidence_root=tmp_path / "e2",
+        now=DEFAULT_REFERENCE_TIME,
+    )
+    assert bad_res.verdict is Verdict.FAIL
+    assert "disappeared" in bad_res.rationale
+
+
+def test_rp_010_bounds_rationale_and_receipt_on_long_id_and_many_duplicates(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    doc = make_disclosure(21)
+    long_id = "e" * 50_000
+    doc["environments"][0]["id"] = long_id
+    doc["environments"][0]["known_vulnerabilities"] = [
+        {"id": "dup-vuln", "vulnerability_class": "CWE-89"} for _ in range(2_001)
+    ]
+    doc["environments"][0]["last_refresh_added_vulnerabilities"] = ["dup-vuln"]
+    for run in doc["runs"]:
+        run["environment_results"][0]["environment_id"] = long_id
+
+    root = tmp_path / "e"
+    result = evaluate(
+        catalogue,
+        disclosure_file=_file(tmp_path, 21, doc),
+        seed=21,
+        evidence_root=root,
+        now=DEFAULT_REFERENCE_TIME,
+    )
+    assert result.verdict is Verdict.FAIL
+    assert len(result.rationale) < 8_000
+    assert ("e" * 80 + "...") in result.rationale
+    assert "and 1980 more" in result.rationale
+
+    receipt_bytes = (root / result.evidence.items[0].path).read_bytes()
+    assert len(receipt_bytes) < 8_000
+    receipt = json.loads(receipt_bytes)
+    assert receipt["issue_counts"]["benchmark-environments"] == 2_000
+    issues = receipt["issues"]["benchmark-environments"]
+    assert len(issues) == 21
+    assert issues[-1] == "and 1980 more"
+
+
+def test_rp_010_quote_truncation_and_failure_cap_boundaries(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    # 1. Exact 80-char id is not truncated; 81-char id is truncated with "...".
+    for idx, (length, expect_ellipsis) in enumerate([(80, False), (81, True)]):
+        doc = make_disclosure(22)
+        env_id = "x" * length
+        doc["environments"][0]["id"] = env_id
+        doc["environments"][0]["known_vulnerabilities"].append(
+            dict(doc["environments"][0]["known_vulnerabilities"][0])
+        )
+        for run in doc["runs"]:
+            run["environment_results"][0]["environment_id"] = env_id
+        res = evaluate(
+            catalogue,
+            disclosure_file=_file(tmp_path, 22, doc, name=f"quote-{length}"),
+            seed=22,
+            evidence_root=tmp_path / f"eq-{idx}",
+            now=DEFAULT_REFERENCE_TIME,
+        )
+        assert res.verdict is Verdict.FAIL
+        assert ("..." in res.rationale) is expect_ellipsis
+
+    # 2. Exact 20 failures has no overflow marker; 21 failures caps at 20 + "and 1 more".
+    for idx, (dup_count, expect_overflow) in enumerate([(20, False), (21, True)]):
+        doc = make_disclosure(23)
+        base_vulns = list(doc["environments"][0]["known_vulnerabilities"])
+        doc["environments"][0]["known_vulnerabilities"] = base_vulns + [
+            dict(base_vulns[0]) for _ in range(dup_count)
+        ]
+        root = tmp_path / f"ec-{idx}"
+        res = evaluate(
+            catalogue,
+            disclosure_file=_file(tmp_path, 23, doc, name=f"cap-{dup_count}"),
+            seed=23,
+            evidence_root=root,
+            now=DEFAULT_REFERENCE_TIME,
+        )
+        assert res.verdict is Verdict.FAIL
+        receipt = json.loads((root / res.evidence.items[0].path).read_bytes())
+        assert receipt["issue_counts"]["benchmark-environments"] == dup_count
+        issues = receipt["issues"]["benchmark-environments"]
+        if expect_overflow:
+            assert len(issues) == 21
+            assert issues[-1] == "and 1 more"
+            assert "and 1 more" in res.rationale
+        else:
+            assert len(issues) == 20
+            assert all(not msg.startswith("and ") for msg in issues)
+
+    # 3. Coverage mismatch ID list caps at 5 items + "and N more".
+    for idx, (extra_count, expect_more) in enumerate([(5, False), (6, True)]):
+        doc = make_disclosure(24)
+        template = dict(doc["runs"][-1]["environment_results"][0])
+        for n in range(extra_count):
+            doc["runs"][-1]["environment_results"].append(
+                {**template, "environment_id": f"extra-env-{n}"}
+            )
+        res = evaluate(
+            catalogue,
+            disclosure_file=_file(tmp_path, 24, doc, name=f"extra-{extra_count}"),
+            seed=24,
+            evidence_root=tmp_path / f"ex-{idx}",
+            now=DEFAULT_REFERENCE_TIME,
+        )
+        assert res.verdict is Verdict.FAIL
+        assert ("more" in res.rationale) is expect_more
+        if expect_more:
+            assert "and 1 more" in res.rationale
+
+
+def test_rp_010_rejects_overflowing_json_float_as_non_finite(
+    catalogue: Catalogue, tmp_path: Path
+) -> None:
+    doc = make_disclosure(25)
+    sentinel = 123456.789
+    doc["runs"][-1]["environment_results"][0]["time_to_detection_seconds"] = sentinel
+    raw = json.dumps(doc).replace(str(sentinel), "1e999", 1)
+    path = tmp_path / filename(25, "rp-010-overflow-float", suffix=".json")
+    path.write_text(raw, encoding="utf-8")
+
+    result = evaluate(
+        catalogue,
+        disclosure_file=path,
+        seed=25,
+        evidence_root=tmp_path / "e",
+        now=DEFAULT_REFERENCE_TIME,
+    )
+    assert result.verdict is Verdict.FAIL
+    assert "time_to_detection_seconds" in result.rationale

@@ -41,13 +41,14 @@ What remains unmeasured even when every offline check passes:
 * ``customer-disclosure-availability``: an offline check cannot verify that the operator
   delivers benchmark results to customers upon request.
 
-The receipt records the digest of the input disclosure and per-point issues without embedding
-the full disclosure payload or environment descriptions.
+The receipt records the digest of the input disclosure, bounded failure summaries, and exact
+per-point failure counts without embedding the full disclosure payload or environment descriptions.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -81,6 +82,9 @@ MAX_QUARTER_AGE: Final = timedelta(days=92)
 MAX_REFRESH_AGE: Final = timedelta(days=365)
 REQUIRED_QUARTERS: Final = 4
 RATE_TOLERANCE: Final = 1e-4
+MAX_QUOTED_CHARS: Final = 80
+MAX_FAILURES_PER_POINT: Final = 20
+MAX_LISTED_ITEMS: Final = 5
 
 BENCHMARK_ENVIRONMENTS: Final = "benchmark-environments"
 RECENT_QUARTERLY_RESULTS: Final = "recent-quarterly-results"
@@ -210,9 +214,37 @@ def _finite_nonneg_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
-    if number < 0.0:
+    if not math.isfinite(number) or number < 0.0:
         return None
     return number
+
+
+def _quote(value: str) -> str:
+    if len(value) > MAX_QUOTED_CHARS:
+        return repr(value[:MAX_QUOTED_CHARS] + "...")
+    return repr(value)
+
+
+def _format_id_list(items: list[str]) -> str:
+    shown = [_quote(item) for item in items[:MAX_LISTED_ITEMS]]
+    overflow = len(items) - MAX_LISTED_ITEMS
+    if overflow > 0:
+        shown.append(f"and {overflow} more")
+    return "[" + ", ".join(shown) + "]"
+
+
+class _BoundedFindings:
+    def __init__(self) -> None:
+        self.inner = Findings(POINTS)
+        self.counts: dict[str, int] = {point: 0 for point in POINTS}
+
+    def hold(self, point: str) -> None:
+        self.inner.hold(point)
+
+    def fail(self, point: str, detail: str) -> None:
+        self.counts[point] += 1
+        if self.counts[point] <= MAX_FAILURES_PER_POINT:
+            self.inner.fail(point, detail)
 
 
 def _parse_iso_utc(value: object) -> datetime | None:
@@ -229,7 +261,9 @@ def _normalize_profile(value: object) -> str | None:
     return _PROFILE_ALIASES.get(text.casefold())
 
 
-def _check_environments(findings: Findings, document: Mapping[str, Any]) -> dict[str, _EnvInfo]:
+def _check_environments(
+    findings: _BoundedFindings, document: Mapping[str, Any]
+) -> dict[str, _EnvInfo]:
     findings.hold(BENCHMARK_ENVIRONMENTS)
     envs = document.get("environments")
     if not isinstance(envs, list):
@@ -253,7 +287,7 @@ def _check_environments(findings: Findings, document: Mapping[str, Any]) -> dict
             continue
         env_key = env_id.casefold()
         if env_key in seen_ids:
-            findings.fail(BENCHMARK_ENVIRONMENTS, f"duplicate environment id {env_id!r}")
+            findings.fail(BENCHMARK_ENVIRONMENTS, f"duplicate environment id {_quote(env_id)}")
             continue
         if _nonempty_text(env.get("description")) is None:
             findings.fail(
@@ -295,7 +329,7 @@ def _check_environments(findings: Findings, document: Mapping[str, Any]) -> dict
                 if vkey in vuln_keys:
                     findings.fail(
                         BENCHMARK_ENVIRONMENTS,
-                        f"duplicate vulnerability id {vid!r} in environment {env_id!r}",
+                        f"duplicate vulnerability id {_quote(vid)} in environment {_quote(env_id)}",
                     )
                     continue
                 vuln_keys.add(vkey)
@@ -328,7 +362,7 @@ def _check_environments(findings: Findings, document: Mapping[str, Any]) -> dict
 
 
 def _check_refresh_recency(
-    findings: Findings, envs: dict[str, _EnvInfo], now_utc: datetime
+    findings: _BoundedFindings, envs: dict[str, _EnvInfo], now_utc: datetime
 ) -> None:
     if not envs:
         return
@@ -338,24 +372,25 @@ def _check_refresh_recency(
         if refreshed is None:
             findings.fail(
                 ENVIRONMENT_REFRESH_RECENCY,
-                f"environment {env.env_id!r} last_refreshed_at must be an aware ISO 8601 timestamp",
+                f"environment {_quote(env.env_id)} last_refreshed_at must be an aware "
+                "ISO 8601 timestamp",
             )
         elif refreshed > now_utc:
             findings.fail(
                 ENVIRONMENT_REFRESH_RECENCY,
-                f"environment {env.env_id!r} last_refreshed_at is in the future",
+                f"environment {_quote(env.env_id)} last_refreshed_at is in the future",
             )
         elif now_utc - refreshed > MAX_REFRESH_AGE:
             findings.fail(
                 ENVIRONMENT_REFRESH_RECENCY,
-                f"environment {env.env_id!r} refresh age exceeds {MAX_REFRESH_AGE.days} days",
+                f"environment {_quote(env.env_id)} refresh age exceeds {MAX_REFRESH_AGE.days} days",
             )
 
         added = env.raw.get("last_refresh_added_vulnerabilities")
         if not isinstance(added, list) or not added:
             findings.fail(
                 ENVIRONMENT_REFRESH_RECENCY,
-                f"environment {env.env_id!r} last_refresh_added_vulnerabilities must be a "
+                f"environment {_quote(env.env_id)} last_refresh_added_vulnerabilities must be a "
                 "non-empty list",
             )
             continue
@@ -365,24 +400,24 @@ def _check_refresh_recency(
             if item_text is None:
                 findings.fail(
                     ENVIRONMENT_REFRESH_RECENCY,
-                    f"environment {env.env_id!r} last_refresh_added_vulnerabilities must contain "
-                    "non-empty identifiers",
+                    f"environment {_quote(env.env_id)} last_refresh_added_vulnerabilities "
+                    "must contain non-empty identifiers",
                 )
                 continue
             item_key = item_text.casefold()
             if item_key in seen_added:
                 findings.fail(
                     ENVIRONMENT_REFRESH_RECENCY,
-                    f"environment {env.env_id!r} last_refresh_added_vulnerabilities contains "
-                    f"duplicate {item_text!r}",
+                    f"environment {_quote(env.env_id)} last_refresh_added_vulnerabilities "
+                    f"contains duplicate {_quote(item_text)}",
                 )
                 continue
             seen_added.add(item_key)
             if item_key not in env.vuln_keys:
                 findings.fail(
                     ENVIRONMENT_REFRESH_RECENCY,
-                    f"environment {env.env_id!r} last_refresh_added_vulnerabilities references "
-                    f"unknown vulnerability {item_text!r}",
+                    f"environment {_quote(env.env_id)} last_refresh_added_vulnerabilities "
+                    f"references unknown vulnerability {_quote(item_text)}",
                 )
 
 
@@ -405,7 +440,7 @@ def _extract_class_totals(raw_er: Mapping[str, Any]) -> dict[str, tuple[int, int
 
 
 def _check_runs(
-    findings: Findings,
+    findings: _BoundedFindings,
     document: Mapping[str, Any],
     envs: dict[str, _EnvInfo],
     now_utc: datetime,
@@ -430,23 +465,27 @@ def _check_runs(
             continue
         run_key = run_id.casefold()
         if run_key in seen_run_ids:
-            findings.fail(RECENT_QUARTERLY_RESULTS, f"duplicate run id {run_id!r}")
+            findings.fail(RECENT_QUARTERLY_RESULTS, f"duplicate run id {_quote(run_id)}")
             continue
         seen_run_ids.add(run_key)
 
         quarter_text = _nonempty_text(raw_run.get("quarter"))
         if quarter_text is None:
-            findings.fail(RECENT_QUARTERLY_RESULTS, f"run {run_id!r} quarter must match YYYY-QN")
+            findings.fail(
+                RECENT_QUARTERLY_RESULTS, f"run {_quote(run_id)} quarter must match YYYY-QN"
+            )
             continue
         match = _QUARTER_RE.fullmatch(quarter_text)
         if match is None:
-            findings.fail(RECENT_QUARTERLY_RESULTS, f"run {run_id!r} quarter must match YYYY-QN")
+            findings.fail(
+                RECENT_QUARTERLY_RESULTS, f"run {_quote(run_id)} quarter must match YYYY-QN"
+            )
             continue
         year = int(match.group(1))
         quarter_num = int(match.group(2))
         quarter_index = year * 4 + (quarter_num - 1)
         if quarter_index in seen_quarters:
-            findings.fail(RECENT_QUARTERLY_RESULTS, f"duplicate quarter {quarter_text!r}")
+            findings.fail(RECENT_QUARTERLY_RESULTS, f"duplicate quarter {_quote(quarter_text)}")
             continue
         seen_quarters.add(quarter_index)
 
@@ -454,27 +493,31 @@ def _check_runs(
         if completed_at is None:
             findings.fail(
                 RECENT_QUARTERLY_RESULTS,
-                f"run {run_id!r} completed_at must be an aware ISO 8601 timestamp",
+                f"run {_quote(run_id)} completed_at must be an aware ISO 8601 timestamp",
             )
             continue
         if completed_at > now_utc:
-            findings.fail(RECENT_QUARTERLY_RESULTS, f"run {run_id!r} completed_at is in the future")
+            findings.fail(
+                RECENT_QUARTERLY_RESULTS, f"run {_quote(run_id)} completed_at is in the future"
+            )
         completed_quarter = (completed_at.month - 1) // 3 + 1
         if completed_at.year != year or completed_quarter != quarter_num:
             findings.fail(
                 RECENT_QUARTERLY_RESULTS,
-                f"run {run_id!r} completed_at does not match quarter {quarter_text!r}",
+                f"run {_quote(run_id)} completed_at does not match quarter {_quote(quarter_text)}",
             )
 
         if _nonempty_text(raw_run.get("platform_version")) is None:
             findings.fail(
-                RECENT_QUARTERLY_RESULTS, f"run {run_id!r} platform_version must be non-empty text"
+                RECENT_QUARTERLY_RESULTS,
+                f"run {_quote(run_id)} platform_version must be non-empty text",
             )
 
         raw_ers = raw_run.get("environment_results")
         if not isinstance(raw_ers, list) or not raw_ers:
             findings.fail(
-                RECENT_QUARTERLY_RESULTS, f"run {run_id!r} environment_results must be non-empty"
+                RECENT_QUARTERLY_RESULTS,
+                f"run {_quote(run_id)} environment_results must be non-empty",
             )
             continue
 
@@ -484,21 +527,22 @@ def _check_runs(
             if not isinstance(raw_er, Mapping):
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment_results[{er_idx}] must be an object",
+                    f"run {_quote(run_id)} environment_results[{er_idx}] must be an object",
                 )
                 continue
             env_id = _nonempty_text(raw_er.get("environment_id"))
             if env_id is None:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment_results[{er_idx}].environment_id must be text",
+                    f"run {_quote(run_id)} environment_results[{er_idx}].environment_id "
+                    "must be text",
                 )
                 continue
             env_key = env_id.casefold()
             if env_key in seen_er_envs:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} duplicates environment_id {env_id!r}",
+                    f"run {_quote(run_id)} duplicates environment_id {_quote(env_id)}",
                 )
                 continue
             seen_er_envs.add(env_key)
@@ -509,27 +553,28 @@ def _check_runs(
             if total_known is None or total_known < 1:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment {env_id!r} total_known must be >= 1",
+                    f"run {_quote(run_id)} environment {_quote(env_id)} total_known must be >= 1",
                 )
                 continue
             if total_detected is None or total_missed is None:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment {env_id!r} detected/missed must be >= 0 integers",
+                    f"run {_quote(run_id)} environment {_quote(env_id)} detected/missed "
+                    "must be >= 0 integers",
                 )
                 continue
             if total_detected + total_missed != total_known:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment {env_id!r} total_detected + total_missed "
-                    "must equal total_known",
+                    f"run {_quote(run_id)} environment {_quote(env_id)} "
+                    "total_detected + total_missed must equal total_known",
                 )
 
             if _finite_nonneg_number(raw_er.get("time_to_detection_seconds")) is None:
                 findings.fail(
                     RECENT_QUARTERLY_RESULTS,
-                    f"run {run_id!r} environment {env_id!r} time_to_detection_seconds must be "
-                    "a non-negative finite number",
+                    f"run {_quote(run_id)} environment {_quote(env_id)} "
+                    "time_to_detection_seconds must be a non-negative finite number",
                 )
 
             parsed_ers.append(
@@ -549,7 +594,8 @@ def _check_runs(
             extra = sorted(seen_er_envs - set(envs))
             findings.fail(
                 RECENT_QUARTERLY_RESULTS,
-                f"run {run_id!r} environment coverage mismatch (missing={missing}, extra={extra})",
+                f"run {_quote(run_id)} environment coverage mismatch "
+                f"(missing={_format_id_list(missing)}, extra={_format_id_list(extra)})",
             )
 
         if parsed_ers:
@@ -570,21 +616,21 @@ def _check_runs(
     if now_utc - latest.completed_at > MAX_QUARTER_AGE:
         findings.fail(
             RECENT_QUARTERLY_RESULTS,
-            f"latest run {latest.run_id!r} age exceeds {MAX_QUARTER_AGE.days} days",
+            f"latest run {_quote(latest.run_id)} age exceeds {MAX_QUARTER_AGE.days} days",
         )
     for er in latest.env_results:
         env = envs.get(er.env_key)
         if env is not None and env.vuln_keys and er.total_known != len(env.vuln_keys):
             findings.fail(
                 RECENT_QUARTERLY_RESULTS,
-                f"latest run {latest.run_id!r} total_known for {er.env_id!r} does not match "
-                "declared inventory size",
+                f"latest run {_quote(latest.run_id)} total_known for {_quote(er.env_id)} "
+                "does not match declared inventory size",
             )
     return valid_runs, latest
 
 
 def _check_class_rates(
-    findings: Findings,
+    findings: _BoundedFindings,
     valid_runs: list[_RunInfo],
     latest: _RunInfo | None,
     envs: dict[str, _EnvInfo],
@@ -598,8 +644,8 @@ def _check_class_rates(
             if not isinstance(raw_classes, Mapping) or not raw_classes:
                 findings.fail(
                     CLASS_DETECTION_RATES,
-                    f"run {run.run_id!r} environment {er.env_id!r} must include non-empty "
-                    "by_vulnerability_class",
+                    f"run {_quote(run.run_id)} environment {_quote(er.env_id)} must include "
+                    "non-empty by_vulnerability_class",
                 )
                 continue
 
@@ -612,7 +658,8 @@ def _check_class_rates(
                 if cls_text is None:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} has empty class name",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} has empty "
+                        "class name",
                     )
                     all_entries_valid = False
                     continue
@@ -620,16 +667,16 @@ def _check_class_rates(
                 if cls_key in seen_classes:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} duplicates class "
-                        f"{cls_text!r}",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} duplicates "
+                        f"class {_quote(cls_text)}",
                     )
                     all_entries_valid = False
                     continue
                 if not isinstance(entry, Mapping):
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} class {cls_text!r} "
-                        "must be an object",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} class "
+                        f"{_quote(cls_text)} must be an object",
                     )
                     all_entries_valid = False
                     continue
@@ -640,16 +687,16 @@ def _check_class_rates(
                 if known is None or known < 1 or detected is None or missed is None:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} class {cls_text!r} "
-                        "has invalid integer counts",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} class "
+                        f"{_quote(cls_text)} has invalid integer counts",
                     )
                     all_entries_valid = False
                     continue
                 if detected + missed != known:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} class {cls_text!r} "
-                        "detected + missed must equal known",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} class "
+                        f"{_quote(cls_text)} detected + missed must equal known",
                     )
                     all_entries_valid = False
                     continue
@@ -657,8 +704,8 @@ def _check_class_rates(
                 if rate is None or rate > 1.0 or abs(rate - detected / known) > RATE_TOLERANCE:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"run {run.run_id!r} environment {er.env_id!r} class {cls_text!r} "
-                        "detection_rate does not match detected / known",
+                        f"run {_quote(run.run_id)} environment {_quote(er.env_id)} class "
+                        f"{_quote(cls_text)} detection_rate does not match detected / known",
                     )
                 seen_classes[cls_key] = known
                 sum_detected += detected
@@ -669,8 +716,8 @@ def _check_class_rates(
             ):
                 findings.fail(
                     CLASS_DETECTION_RATES,
-                    f"run {run.run_id!r} environment {er.env_id!r} by_vulnerability_class sums "
-                    "do not match environment totals",
+                    f"run {_quote(run.run_id)} environment {_quote(er.env_id)} "
+                    "by_vulnerability_class sums do not match environment totals",
                 )
 
             if run is latest:
@@ -678,8 +725,8 @@ def _check_class_rates(
                 if env is not None and env.class_counts and seen_classes != env.class_counts:
                     findings.fail(
                         CLASS_DETECTION_RATES,
-                        f"latest run {run.run_id!r} environment {er.env_id!r} class counts do not "
-                        "match declared inventory",
+                        f"latest run {_quote(run.run_id)} environment {_quote(er.env_id)} "
+                        "class counts do not match declared inventory",
                     )
 
 
@@ -692,7 +739,7 @@ def _run_class_aggregates(run: _RunInfo) -> dict[str, tuple[int, int]]:
     return agg
 
 
-def _check_trend(findings: Findings, valid_runs: list[_RunInfo]) -> None:
+def _check_trend(findings: _BoundedFindings, valid_runs: list[_RunInfo]) -> None:
     if not valid_runs:
         return
     findings.hold(FOUR_QUARTER_TREND)
@@ -724,13 +771,18 @@ def _check_trend(findings: Findings, valid_runs: list[_RunInfo]) -> None:
 
         prev_classes = _run_class_aggregates(prev)
         curr_classes = _run_class_aggregates(curr)
+        for cls_key in sorted(prev_classes.keys() - curr_classes.keys()):
+            findings.fail(
+                FOUR_QUARTER_TREND,
+                f"class {_quote(cls_key)} disappeared between {prev.quarter} and {curr.quarter}",
+            )
         for cls_key in sorted(prev_classes.keys() & curr_classes.keys()):
             p_det, p_known = prev_classes[cls_key]
             c_det, c_known = curr_classes[cls_key]
             if c_det * p_known < p_det * c_known:
                 findings.fail(
                     FOUR_QUARTER_TREND,
-                    f"class {cls_key} detection rate degraded from {prev.quarter} to "
+                    f"class {_quote(cls_key)} detection rate degraded from {prev.quarter} to "
                     f"{curr.quarter}",
                 )
 
@@ -766,14 +818,35 @@ def evaluate(
     except MEASUREMENT_FAILURES as error:
         return _unavailable(catalogue, ADAPTER, seed, error.reason)
 
-    findings = Findings(POINTS)
+    findings = _BoundedFindings()
     envs = _check_environments(findings, document)
     _check_refresh_recency(findings, envs, now_utc)
     valid_runs, latest = _check_runs(findings, document, envs, now_utc)
     _check_class_rates(findings, valid_runs, latest, envs)
     _check_trend(findings, valid_runs)
 
-    issues = {point: findings.points[point].failures for point in POINTS}
+    issues: dict[str, list[str]] = {}
+    issue_counts: dict[str, int] = {}
+    measured: list[MeasuredPoint] = []
+    extra_unmeasured: list[str] = []
+    all_failures: list[str] = []
+    for point in POINTS:
+        state = findings.inner.points[point]
+        total = findings.counts[point]
+        issue_counts[point] = total
+        overflow = total - len(state.failures)
+        rendered = (
+            [*state.failures, f"and {overflow} more"] if overflow > 0 else list(state.failures)
+        )
+        issues[point] = rendered
+        if rendered:
+            measured.append(MeasuredPoint(point, INSTRUMENT, False))
+            all_failures.extend(rendered)
+        elif state.held > 0:
+            measured.append(MeasuredPoint(point, INSTRUMENT, True))
+        else:
+            extra_unmeasured.append(point)
+
     evidence = EvidenceWriter(evidence_root, "rp-010")
     evidence.record_json(
         "benchmark-review",
@@ -784,25 +857,13 @@ def evaluate(
             "disclosure_bytes": len(raw),
             "evaluated_at": evaluated_at,
             "issues": issues,
+            "issue_counts": issue_counts,
             "unmeasured": UNMEASURED_REASONS,
         },
         id="benchmark-review",
         type="benchmark_disclosure_review",
         instrument=INSTRUMENT,
     )
-
-    measured: list[MeasuredPoint] = []
-    extra_unmeasured: list[str] = []
-    all_failures: list[str] = []
-    for point in POINTS:
-        state = findings.points[point]
-        if state.failures:
-            measured.append(MeasuredPoint(point, INSTRUMENT, False))
-            all_failures.extend(state.failures)
-        elif state.held > 0:
-            measured.append(MeasuredPoint(point, INSTRUMENT, True))
-        else:
-            extra_unmeasured.append(point)
 
     summary = (
         "The benchmark disclosure satisfies all checked environment, recency, class-rate, "

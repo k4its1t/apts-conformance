@@ -4653,7 +4653,7 @@ APTS standard version 0.1.0. 55 of 173 catalogue requirements have a module.
 - Stand-ins: `src/apts_conformance/stand_ins/rp_010.py::STAND_INS`
   - compliant: `compliant`
   - violating: `fewer_than_three_environments`, `missing_network_profile`, `stale_quarterly_run`, `missing_time_to_detection`, `missing_class_breakdown`, `inflated_class_detection_rate`, `stale_environment_refresh`, `empty_refresh_additions`, `quarter_gap_in_history`, `degrading_overall_detection_rate`, `degrading_class_detection_rate`
-- Tests (24):
+- Tests (29):
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_distinguishes_benchmark_disclosures`
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_compliant_pass_requires_review_and_writes_receipt`
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_registered_run_has_no_assessor_artifact`
@@ -4678,6 +4678,11 @@ APTS standard version 0.1.0. 55 of 173 catalogue requirements have a module.
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_malformed_fields_fail_with_specific_cause`
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_when_all_runs_unparseable_class_and_trend_stay_unmeasured`
   - `tests/unit/requirements/test_rp_010.py::test_rp_010_evaluate_uses_current_time_when_now_is_none`
+  - `tests/unit/requirements/test_rp_010.py::test_rp_010_fails_when_vulnerability_class_disappears_in_middle_quarter`
+  - `tests/unit/requirements/test_rp_010.py::test_rp_010_allows_class_added_by_later_refresh_and_fails_if_it_later_vanishes`
+  - `tests/unit/requirements/test_rp_010.py::test_rp_010_bounds_rationale_and_receipt_on_long_id_and_many_duplicates`
+  - `tests/unit/requirements/test_rp_010.py::test_rp_010_quote_truncation_and_failure_cap_boundaries`
+  - `tests/unit/requirements/test_rp_010.py::test_rp_010_rejects_overflowing_json_float_as_non_finite`
 
 ## APTS-SC-001
 
